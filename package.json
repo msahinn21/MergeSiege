@@ -1,0 +1,10 @@
+{
+  "name": "merge-siege",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Merge Siege - tower defense x merge x plinko web game",
+  "dependencies": {
+    "playwright": "^1.61.1"
+  }
+}

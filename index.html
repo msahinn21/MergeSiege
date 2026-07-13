@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Merge Siege</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #0c0e16;
+    overflow: hidden;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: none;
+  }
+  #wrap {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  /* Internal resolution is 480x720. At the test harness's 1280x720 viewport this
+     renders 1:1 (height:100vh -> 720), so canvas mouse coords == game coords. */
+  #game {
+    height: 100vh;
+    width: auto;
+    max-width: 100vw;
+    max-height: 100vh;
+    display: block;
+    background: #0c0e16;
+    image-rendering: -webkit-optimize-contrast;
+    box-shadow: 0 0 40px rgba(0,0,0,0.6);
+  }
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="480" height="720"></canvas>
+  </div>
+  <script src="game.js"></script>
+</body>
+</html>
