@@ -5,7 +5,8 @@
    Coordinate system: origin top-left. x → right, y → down.
    Castle sits at the TOP (small y). Gate at the BOTTOM (large y).
    Enemies climb UP (−y) from the gate toward the castle.
-   Cannonballs fall DOWN (+y) from the cannon through the pin board.
+   Cannonballs fall DOWN (+y) from the cannon through the pin board. The player
+   aims the cannon: hold anywhere off a pin, slide left/right, release to drop.
    ========================================================================== */
 
 (() => {
@@ -19,9 +20,9 @@
 
   // ---- Layout constants ---------------------------------------------------
   const COLS = 5, ROWS = 8, CELL = 72;
-  const BOARD_W = COLS * CELL;                 // 432
-  const BOARD_X0 = (W - BOARD_W) / 2;          // 24
-  const BOARD_X1 = BOARD_X0 + BOARD_W;         // 456
+  const BOARD_W = COLS * CELL;                 // 360
+  const BOARD_X0 = (W - BOARD_W) / 2;          // 60
+  const BOARD_X1 = BOARD_X0 + BOARD_W;         // 420
   const BOARD_Y0 = 96;
   const BOARD_H = ROWS * CELL;                 // 576
   const BOARD_Y1 = BOARD_Y0 + BOARD_H;         // 672
@@ -48,7 +49,7 @@
 
   const TOTAL_WAVES = 5;
   const BASE_CAP = 100;
-  const BASE_CD = 0.95;
+  const BASE_CD = 0.72;
   const GNAW_TIME = 4.5; // seconds of enemy contact to knock a pin down one tier
 
   // ---- Utilities ----------------------------------------------------------
@@ -69,7 +70,7 @@
 
   // ---- Game state ---------------------------------------------------------
   const G = {
-    mode: "menu", // menu | playing | draft | placing | win | gameover
+    mode: "menu", // menu | aiming | playing | draft | placing | win | gameover
     wave: 1,
     board: [],            // board[row][col] = null | {tier, gnaw}
     balls: [],
@@ -79,8 +80,10 @@
     castle: { hp: 120, max: 120 },
     gold: 0,
     kills: 0,
-    // cannon
-    cannon: { x: W / 2, dir: 1, timer: BASE_CD },
+    // cannon — the player picks its x once per wave (mode "aiming"): slide
+    // left/right, release to lock. It then auto-fires from there all wave.
+    cannon: { x: W / 2, timer: BASE_CD },
+    aim: { active: false, touched: false },
     // runes / passives
     runes: { rapid: 0, heavy: false, bigBoom: false },
     // wave spawn control
@@ -143,7 +146,7 @@
   // ---- Derived rune values ------------------------------------------------
   const effCap = () => BASE_CAP * (G.runes.heavy ? 1.25 : 1);
   const gravityNow = () => 900 * (G.runes.heavy ? 0.82 : 1);
-  const fireCooldown = () => Math.max(0.55, BASE_CD * Math.pow(0.82, G.runes.rapid));
+  const fireCooldown = () => Math.max(0.42, BASE_CD * Math.pow(0.82, G.runes.rapid));
   const boomScale = () => (G.runes.bigBoom ? 1.3 : 1);
 
   // ---- Board helpers ------------------------------------------------------
@@ -200,7 +203,8 @@
     G.balls = []; G.enemies = []; G.fx = []; G.golds = [];
     G.castle.hp = G.castle.max = 120;
     G.gold = 0; G.kills = 0; G.wave = 1;
-    G.cannon = { x: W / 2, dir: 1, timer: fireCooldown() };
+    G.cannon = { x: W / 2, timer: fireCooldown() };
+    G.aim = { active: false, touched: false };
     G.runes = { rapid: 0, heavy: false, bigBoom: false };
     G.selected = null; G.pointerDownPin = null;
     G.draft = null; G.pending = null; G.banner = "";
@@ -220,18 +224,32 @@
 
   function startGame() { resetGame(); beginWave(1); }
 
+  // Every wave opens with the aim phase: the board is frozen (no enemies, no
+  // balls) while the player slides the cannon to the column they want. Releasing
+  // locks it and starts the wave — see lockAim().
   function beginWave(n) {
     G.wave = n;
-    G.mode = "playing";
+    G.mode = "aiming";
     G.balls = [];
     G.enemies = [];
     G.selected = null;
+    G.aim = { active: false, touched: false };
     G.spawn.count = 3 + Math.round(n * 1.7);
     G.spawn.done = 0;
     G.spawn.interval = Math.max(0.75, 1.5 - n * 0.06);
     G.spawn.timer = 0.6;
     G.cannon.timer = fireCooldown();
     G.banner = "";
+  }
+
+  // Freeze the cannon where the player left it and run the wave. The spot holds
+  // until the next wave's aim phase — no re-aiming mid-wave, by design.
+  function lockAim() {
+    G.mode = "playing";
+    G.aim.active = false;
+    G.cannon.timer = 0.2;  // first shot lands right after the lock, not a full CD later
+    addFx({ type: "ring", x: G.cannon.x, y: CANNON_Y + 16, life: 0.35, r0: 4, r1: 30, color: "#7cc8ff" });
+    SFX.place();
   }
 
   function spawnEnemy() {
@@ -248,16 +266,24 @@
     });
   }
 
-  function dropBall() {
+  // Entry x is exactly the column the player locked — no random deviation, or
+  // the choice wouldn't read as a choice. The small vx jitter is what keeps a
+  // locked cannon from firing the same path forever: it breaks the symmetry of
+  // a ball landing dead-centre on a pin, and the plinko amplifies it into a fan.
+  function dropBall(x) {
+    const bx = clamp(x, BOARD_X0 + BALL_R, BOARD_X1 - BALL_R);
     G.balls.push({
-      x: clamp(G.cannon.x + rand(-26, 26), BOARD_X0 + BALL_R, BOARD_X1 - BALL_R),
+      x: bx,
       y: CANNON_Y + 16,
-      vx: rand(-30, 30), vy: 70,
+      vx: rand(-9, 9), vy: 70,
       charge: 1, hit: new Set(), age: 0,
     });
-    addFx({ type: "muzzle", x: G.cannon.x, y: CANNON_Y + 6, life: 0.16 });
+    addFx({ type: "muzzle", x: bx, y: CANNON_Y + 6, life: 0.16 });
     SFX.fire();
   }
+
+  const setAimX = (x) => { G.cannon.x = clamp(x, BOARD_X0 + BALL_R, BOARD_X1 - BALL_R); };
+  const aimCol = () => clamp(Math.floor((G.cannon.x - BOARD_X0) / CELL), 0, COLS - 1);
 
   // ---- Explosion ----------------------------------------------------------
   function explode(x, y, charge) {
@@ -334,12 +360,12 @@
 
     if (G.mode !== "playing") return;
 
-    // ---- Cannon: fixed under the castle, fires on cooldown ----
-    // No aiming (per design). Balls enter center-top with a small random
-    // deviation and spread across the board by bouncing off pins (plinko).
-    G.cannon.x = W / 2;
+    // ---- Cannon: locked at the spot the player chose, auto-firing ----
+    // The drop column is the wave's one big commitment; the cooldown owns the
+    // rhythm from there. (Only reachable in "playing" — the aim phase returns
+    // above, so the cannon never ticks while the player is still choosing.)
     G.cannon.timer -= dt;
-    if (G.cannon.timer <= 0) { dropBall(); G.cannon.timer = fireCooldown(); }
+    if (G.cannon.timer <= 0) { dropBall(G.cannon.x); G.cannon.timer = fireCooldown(); }
 
     // ---- Balls ----
     const cap = effCap();
@@ -587,11 +613,16 @@
       y: (clientY - r.top) * (H / r.height),
     };
   }
+  // During the aim phase the whole canvas is the aim surface — there is nothing
+  // else to press, so pins keep their merge gesture untouched during the wave.
   function onDown(x, y) {
-    if (G.mode === "playing") {
-      const hit = pinAt(x, y);
-      G.pointerDownPin = hit ? { col: hit.col, row: hit.row } : null;
-    }
+    if (G.mode === "aiming") { G.aim.active = true; G.aim.touched = true; setAimX(x); return; }
+    if (G.mode !== "playing") return;
+    const hit = pinAt(x, y);
+    G.pointerDownPin = hit ? { col: hit.col, row: hit.row } : null;
+  }
+  function onMove(x) {
+    if (G.mode === "aiming" && G.aim.active) setAimX(x);
   }
   function onUp(x, y) {
     audio(); // unlock/resume audio on first gesture (e.g. the start tap)
@@ -600,6 +631,9 @@
       case "win": case "gameover": G.mode = "menu"; break;
       case "draft": handleDraftClick(x, y); break;
       case "placing": resolvePlacement(x, y); break;
+      // Only a release that began on the canvas locks the aim; a stray mouseup
+      // (e.g. the button-up of the click that opened this phase) must not.
+      case "aiming": if (G.aim.active) { setAimX(x); lockAim(); } break;
       case "playing": {
         const hit = pinAt(x, y);
         const up = hit ? { col: hit.col, row: hit.row } : null;
@@ -618,21 +652,38 @@
   }
 
   canvas.addEventListener("mousedown", (e) => { const p = toLogical(e.clientX, e.clientY); onDown(p.x, p.y); });
+  canvas.addEventListener("mousemove", (e) => { const p = toLogical(e.clientX, e.clientY); onMove(p.x); });
   canvas.addEventListener("mouseup", (e) => { const p = toLogical(e.clientX, e.clientY); onUp(p.x, p.y); });
+  // Dragging off the canvas mid-aim still locks, so the gesture isn't swallowed.
+  // Guarded, or every stray mouse-out would run the pin-tap logic.
+  canvas.addEventListener("mouseleave", (e) => {
+    if (!G.aim.active) return;
+    const p = toLogical(e.clientX, e.clientY); onUp(p.x, p.y);
+  });
   canvas.addEventListener("touchstart", (e) => {
     e.preventDefault(); const t = e.changedTouches[0]; const p = toLogical(t.clientX, t.clientY); onDown(p.x, p.y);
+  }, { passive: false });
+  canvas.addEventListener("touchmove", (e) => {
+    e.preventDefault(); const t = e.changedTouches[0]; const p = toLogical(t.clientX, t.clientY); onMove(p.x);
   }, { passive: false });
   canvas.addEventListener("touchend", (e) => {
     e.preventDefault(); const t = e.changedTouches[0]; const p = toLogical(t.clientX, t.clientY); onUp(p.x, p.y);
   }, { passive: false });
+  canvas.addEventListener("touchcancel", () => { G.aim.active = false; });
 
   // keyboard: start on space/enter, fullscreen on 'f'
   window.addEventListener("keydown", (e) => {
     audio(); // unlock/resume audio on first gesture
     if (e.code === "KeyF") { toggleFullscreen(); }
     else if (e.code === "KeyM") { muted = !muted; }
+    else if (G.mode === "aiming" && (e.code === "ArrowLeft" || e.code === "ArrowRight")) {
+      // keyboard nudge for fine-tuning the column on desktop
+      G.aim.touched = true;
+      setAimX(G.cannon.x + (e.code === "ArrowLeft" ? -12 : 12));
+    }
     else if ((e.code === "Space" || e.code === "Enter")) {
       if (G.mode === "menu") startGame();
+      else if (G.mode === "aiming") lockAim();
       else if (G.mode === "win" || G.mode === "gameover") G.mode = "menu";
     }
   });
@@ -651,6 +702,7 @@
     }
     drawBackground();
     drawBoard();
+    drawAimGuide();
     drawPins();
     drawEnemies();
     drawBalls();
@@ -662,6 +714,7 @@
     drawHUD();
     ctx.restore();
 
+    if (G.mode === "aiming") drawAimPhase();
     if (G.mode === "draft") drawDraft();
     if (G.mode === "placing") drawPlacing();
     if (G.mode === "menu") drawMenu();
@@ -881,12 +934,102 @@
 
   function drawCannon() {
     const x = G.cannon.x, y = CANNON_Y;
+    // During the aim phase the cooldown is frozen, but the ball should read as
+    // loaded — it's the thing the player is positioning.
+    const ready = G.mode === "aiming" || G.cannon.timer <= 0;
+    const load = ready ? 1 : 1 - clamp(G.cannon.timer / fireCooldown(), 0, 1);
+
     ctx.fillStyle = "#8090b8";
     ctx.beginPath(); ctx.arc(x, y - 4, 11, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = "#5a6690";
     ctx.fillRect(x - 6, y - 2, 12, 14); // barrel pointing down
-    ctx.fillStyle = "#aab6e0";
+    ctx.fillStyle = ready ? "#aab6e0" : "#6d78a0";
     ctx.beginPath(); ctx.arc(x, y - 4, 4, 0, Math.PI * 2); ctx.fill();
+
+    // reload sweep around the muzzle
+    if (!ready) {
+      ctx.beginPath();
+      ctx.arc(x, y - 4, 15, -Math.PI / 2, -Math.PI / 2 + load * Math.PI * 2);
+      ctx.strokeStyle = "rgba(120,200,255,0.7)";
+      ctx.lineWidth = 2.5; ctx.stroke();
+    }
+
+    // Locked-for-the-wave bracket, so a fixed cannon never reads as a stuck one.
+    if (G.mode === "playing") {
+      ctx.strokeStyle = "rgba(150,195,255,0.45)"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x - 15, y - 14); ctx.lineTo(x - 15, y - 18); ctx.lineTo(x - 9, y - 18);
+      ctx.moveTo(x + 15, y - 14); ctx.lineTo(x + 15, y - 18); ctx.lineTo(x + 9, y - 18);
+      ctx.stroke();
+    }
+
+    // the ball waiting at the muzzle — this is what the player is aiming
+    const by = y + 16;
+    if (ready) {
+      const pulse = 0.5 + 0.5 * Math.sin(G.t * 6);
+      ctx.beginPath(); ctx.arc(x, by, BALL_R + 5 + pulse * 2, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(90,170,255,0.22)"; ctx.fill();
+      ctx.beginPath(); ctx.arc(x, by, BALL_R, 0, Math.PI * 2);
+      ctx.fillStyle = "hsl(210,95%,60%)"; ctx.fill();
+      ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(255,255,255,0.8)"; ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(x, by, BALL_R * (0.45 + 0.55 * load), 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(140,165,220,0.45)"; ctx.fill();
+    }
+  }
+
+  // Dashed line from the muzzle to the first pin row: honest about what the
+  // player actually controls (the entry column), not where the ball ends up —
+  // past the first pin the plinko bounces own the trajectory. During the aim
+  // phase the whole column lights up too, so the choice is legible at a glance.
+  function drawAimGuide() {
+    const aiming = G.mode === "aiming";
+    if (!aiming && G.mode !== "playing") return;
+    const x = G.cannon.x;
+    const ty = BOARD_Y0 + CELL * 1.15;
+
+    if (aiming) {
+      const cx = BOARD_X0 + aimCol() * CELL;
+      ctx.fillStyle = "rgba(120,200,255,0.07)";
+      ctx.fillRect(cx, BOARD_Y0, CELL, BOARD_H);
+      ctx.strokeStyle = "rgba(120,200,255,0.28)"; ctx.lineWidth = 1;
+      ctx.strokeRect(cx + 0.5, BOARD_Y0 + 0.5, CELL - 1, BOARD_H - 1);
+    }
+
+    ctx.save();
+    ctx.setLineDash([6, 7]);
+    ctx.lineDashOffset = -G.t * 40;
+    ctx.strokeStyle = aiming ? "rgba(120,200,255,0.7)" : "rgba(120,200,255,0.18)";
+    ctx.lineWidth = aiming ? 2 : 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x, CANNON_Y + 26);
+    ctx.lineTo(x, ty);
+    ctx.stroke();
+    ctx.restore();
+    if (aiming) {
+      ctx.beginPath();
+      ctx.moveTo(x - 5, ty - 7); ctx.lineTo(x + 5, ty - 7); ctx.lineTo(x, ty);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(120,200,255,0.85)"; ctx.fill();
+    }
+  }
+
+  // Aim-phase overlay. Sits low over the deep band — the rows the player is
+  // reading to make this decision are the upper ones, so keep those clear.
+  function drawAimPhase() {
+    const pw = 340, ph = 50;
+    const px = (W - pw) / 2, py = BOARD_Y1 - ph - 14;
+    ctx.fillStyle = "rgba(6,8,16,0.82)";
+    drawRoundRect(px, py, pw, ph, 12); ctx.fill();
+    ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(120,200,255,0.5)"; ctx.stroke();
+
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = "#cfe4ff"; ctx.font = "bold 13px system-ui";
+    ctx.fillText(`DALGA ${G.wave} · TOPUN KONUMUNU SEÇ`, W / 2, py + 17);
+    ctx.fillStyle = "rgba(150,195,255,0.85)"; ctx.font = "11px system-ui";
+    ctx.fillText(G.aim.touched ? "bırak = kilitle ve dalgayı başlat"
+                               : "basılı tut · sağa sola kaydır · bırak = kilitle",
+                 W / 2, py + 35);
   }
 
   function drawGate() {
@@ -1076,7 +1219,15 @@
       castleHP: Math.ceil(G.castle.hp), castleMax: G.castle.max,
       gold: G.gold, kills: G.kills,
       capacity: Math.round(effCap()),
-      cannon: { x: Math.round(G.cannon.x), y: CANNON_Y, cooldown: +fireCooldown().toFixed(2), timer: +G.cannon.timer.toFixed(2) },
+      cannon: {
+        x: Math.round(G.cannon.x), y: CANNON_Y,
+        cooldown: +fireCooldown().toFixed(2), timer: +G.cannon.timer.toFixed(2),
+        ready: G.cannon.timer <= 0,
+        col: aimCol(),
+        locked: G.mode === "playing",
+        control: "mode 'aiming' at each wave start: drag left/right, release to lock. Then it auto-fires from there for the whole wave.",
+      },
+      aim: { active: G.aim.active, touched: G.aim.touched },
       runes: { rapid: G.runes.rapid, heavy: G.runes.heavy, bigBoom: G.runes.bigBoom },
       spawn: { spawned: G.spawn.done, total: G.spawn.count },
       board: { cols: COLS, rows: ROWS, x0: BOARD_X0, y0: BOARD_Y0, cell: CELL },
