@@ -34,22 +34,64 @@
   // rows 0-2 = wall band (sur), 3-4 = middle (orta), 5-7 = deep band (derin)
   function bandOfRow(r) { return r <= 2 ? "wall" : r <= 4 ? "mid" : "deep"; }
 
-  // ---- Pin tiers (multiplicative charge) ----------------------------------
+  // ---- Pin tiers (ball SPLITTING) -----------------------------------------
+  // A pin no longer multiplies a ball's charge — it shatters the ball into
+  // `frags` fragments. Damage per ball is a flat stat (grown by draft cards),
+  // so a pin's job is purely "how many balls come out the other side".
+  //
+  // Merge has to stay worth doing even though it costs a pin, so tier buys two
+  // things at once: more fragments AND a bigger physical radius (an easier
+  // target to hit at all). Two T1s only out-produce one T2 if a fragment
+  // actually finds the second pin; the merged pin's output is guaranteed.
+  // Counts start at 3, not 2: a doubling board only ever put ~8 balls on screen
+  // (fragments miss more pins than the tree math suggests), which is nowhere
+  // near the rain the split rework exists to produce.
   const TIERS = [
-    { mult: 3,  color: "#4bc0ff" }, // t1
-    { mult: 5,  color: "#5ce87a" }, // t2
-    { mult: 8,  color: "#ffd24a" }, // t3
-    { mult: 13, color: "#ff9f38" }, // t4
-    { mult: 21, color: "#ff5d73" }, // t5
-    { mult: 34, color: "#c58bff" }, // t6
+    { frags: 3,  r: 22, color: "#4bc0ff" }, // t1
+    { frags: 5,  r: 24, color: "#5ce87a" }, // t2
+    { frags: 8,  r: 26, color: "#ffd24a" }, // t3
+    { frags: 12, r: 27, color: "#ff9f38" }, // t4
+    { frags: 17, r: 29, color: "#ff5d73" }, // t5
+    { frags: 24, r: 31, color: "#c58bff" }, // t6
   ];
   const MAX_TIER = TIERS.length;
-  const tierMult = (t) => TIERS[t - 1].mult;
+  const tierFrags = (t) => TIERS[t - 1].frags;
+  const tierR = (t) => TIERS[t - 1].r;
   const tierColor = (t) => TIERS[t - 1].color;
 
   const TOTAL_WAVES = 5;
-  const BASE_CAP = 100;
-  const BASE_CD = 0.72;
+  const BASE_DMG = 3;          // damage one ball deals; draft cards raise it
+  // How many times a ball may split before it stops.
+  //
+  // Depth is USELESS as a balance knob — the tree is exponential in it, so one
+  // step is a ~8x swing in output. Measured: depth 4 pinned MAX_BALLS (320) every
+  // wave and won comfortably; depth 3 peaked at 39 and lost at wave 4. There is
+  // no sane value in between. Depth is therefore fixed at the value that looks
+  // right, and FRAG_DECAY below does the actual shaping.
+  const BASE_DEPTH = 4;
+  // Fragments per split decay with each generation: the first hits are the big
+  // showy bursts, later ones taper to a fine spray. This replaces depth as the
+  // tuning knob because it is continuous — and it reads better, since the split
+  // the player is actually watching is the first one.
+  //
+  // The decay starts only after gen 1 (hence the gen-1 in the exponent). Applied
+  // from gen 0 it has no resolution at all on a T1 board: round(3*0.6)=2 and
+  // round(3*0.8)=2 alike, so every decay value collapsed T1 to 3,2,2,2 — and the
+  // early game is ALL T1, which is why decay 0.6 played identically to depth 3
+  // (peak 32 vs 39, both losing at wave 4).
+  const FRAG_DECAY = 0.65;
+  const MIN_FRAGS = 2;
+  const BASE_BOOM_R = 26;      // explosion radius (flat — no longer charge-scaled)
+  // Hard ceiling; splits degrade to plain bounces at cap. Kept well above normal
+  // peaks (~60-90) on purpose: when the cap binds, board quality stops mattering
+  // because every extra pin just gets swallowed. Measured at 61fps with 150 live
+  // balls, so the headroom is free.
+  const MAX_BALLS = 320;
+  // One drop is now a 30-60 fragment cascade, not a single ball, so it has to be
+  // an EVENT. At the old 0.9s the cannon laid down a continuous fragment stream
+  // that no enemy could cross at any HP value — measured: tripling enemy HP left
+  // the castle untouched, waves just ran longer.
+  const BASE_CD = 2.2;
   const GNAW_TIME = 4.5; // seconds of enemy contact to knock a pin down one tier
 
   // ---- Utilities ----------------------------------------------------------
@@ -80,12 +122,16 @@
     castle: { hp: 120, max: 120 },
     gold: 0,
     kills: 0,
+    dmgDealt: 0,       // balance telemetry (see explode)
     // cannon — the player picks its x once per wave (mode "aiming"): slide
     // left/right, release to lock. It then auto-fires from there all wave.
     cannon: { x: W / 2, timer: BASE_CD },
     aim: { active: false, touched: false },
     // runes / passives
-    runes: { rapid: 0, heavy: false, bigBoom: false },
+    runes: { rapid: 0, heavy: false, bigBoom: false, fork: false },
+    // stacking upgrades from GÜÇ cards — this is where power growth lives now
+    // that pins no longer multiply charge.
+    up: { flat: 0, mult: 1, depth: 0, radius: 0 },
     // wave spawn control
     spawn: { count: 0, done: 0, timer: 0, interval: 1.4 },
     // interaction
@@ -135,7 +181,9 @@
   const SFX = {
     fire: () => blip(230, 0.06, "square", 0.08, 150),
     ding: (tier) => blip(420 + tier * 110, 0.05, "triangle", 0.07),
-    boom: (charge) => { const v = clamp(0.08 + charge / 500, 0.08, 0.32); noiseBurst(0.16 + clamp(charge / 400, 0, 0.22), v, 900); blip(120, 0.16, "sawtooth", v * 0.7, 45); },
+    // Dozens of fragments now burst per second, so this is deliberately short
+    // and quiet — the call site throttles it too (see boomSound()).
+    boom: (dmg) => { const v = clamp(0.05 + dmg / 400, 0.05, 0.2); noiseBurst(0.1 + clamp(dmg / 600, 0, 0.1), v, 900); blip(120, 0.1, "sawtooth", v * 0.6, 45); },
     merge: () => blip(480, 0.09, "sine", 0.12, 940),
     kill: () => blip(320, 0.07, "square", 0.08, 520),
     place: () => blip(360, 0.05, "sine", 0.1, 300),
@@ -143,11 +191,13 @@
     lose: () => blip(200, 0.5, "sawtooth", 0.16, 60),
   };
 
-  // ---- Derived rune values ------------------------------------------------
-  const effCap = () => BASE_CAP * (G.runes.heavy ? 1.25 : 1);
+  // ---- Derived rune / upgrade values --------------------------------------
   const gravityNow = () => 900 * (G.runes.heavy ? 0.82 : 1);
-  const fireCooldown = () => Math.max(0.42, BASE_CD * Math.pow(0.82, G.runes.rapid));
-  const boomScale = () => (G.runes.bigBoom ? 1.3 : 1);
+  const fireCooldown = () => Math.max(1.2, BASE_CD * Math.pow(0.82, G.runes.rapid));
+  const boomRadius = () => (BASE_BOOM_R + G.up.radius) * (G.runes.bigBoom ? 1.3 : 1);
+  // Every ball hits for the same amount — the whole point of the split rework.
+  const ballDamage = () => (BASE_DMG + G.up.flat) * G.up.mult;
+  const splitDepth = () => BASE_DEPTH + G.up.depth + (G.runes.fork ? 1 : 0);
 
   // ---- Board helpers ------------------------------------------------------
   function emptyBoard() {
@@ -195,26 +245,30 @@
   }
 
   // ---- FX -----------------------------------------------------------------
-  function addFx(f) { G.fx.push(f); }
+  // life0 is stamped here so drawFx can normalise progress for any duration —
+  // the split rework shortened several effect lifetimes, and the draw code used
+  // to hard-code the old ones.
+  function addFx(f) { if (f.life0 === undefined) f.life0 = f.life; G.fx.push(f); }
 
   // ---- Reset / start ------------------------------------------------------
   function resetGame() {
     G.board = emptyBoard();
     G.balls = []; G.enemies = []; G.fx = []; G.golds = [];
     G.castle.hp = G.castle.max = 120;
-    G.gold = 0; G.kills = 0; G.wave = 1;
+    G.gold = 0; G.kills = 0; G.wave = 1; G.dmgDealt = 0;
     G.cannon = { x: W / 2, timer: fireCooldown() };
     G.aim = { active: false, touched: false };
-    G.runes = { rapid: 0, heavy: false, bigBoom: false };
+    G.runes = { rapid: 0, heavy: false, bigBoom: false, fork: false };
+    G.up = { flat: 0, mult: 1, depth: 0, radius: 0 };
     G.selected = null; G.pointerDownPin = null;
     G.draft = null; G.pending = null; G.banner = "";
     seedStartingPins();
   }
 
-  // Spread starting pins across upper/mid/deep so balls charge before meeting
-  // shallow enemies, and so the player has same-tier pairs to merge.
+  // Spread starting pins across upper/mid/deep so a drop has room to cascade
+  // before it meets shallow enemies, and so the player has same-tier pairs to merge.
   function seedStartingPins() {
-    // central diamond: balls funnel from the top-center and charge down through it
+    // central diamond: balls funnel from the top-center and split their way down
     placePin(2, 2, 1);                       // wall band (top-center)
     placePin(1, 3, 1); placePin(3, 3, 1);    // upper-mid flanks
     placePin(2, 4, 1);                        // middle center
@@ -254,13 +308,19 @@
 
   function spawnEnemy() {
     const wave = G.wave;
-    const hp = Math.round(9 * Math.pow(1.22, wave - 1)) + wave;
+    // Rebalanced for the split rework: a drop now lands ~8-12 weak fragments
+    // instead of one big charged hit, so total incoming HP had to roughly double
+    // or the old numbers evaporated before an enemy cleared the deep band.
+    const hp = Math.round(19 * Math.pow(1.20, wave - 1)) + wave * 3;
     // enemies pour from a single central gate, then fan out a little as they climb
     const x = clamp(W / 2 + rand(-70, 70), BOARD_X0 + 18, BOARD_X1 - 18);
     G.enemies.push({
       x, y: BOARD_Y1 + 34, r: 15,
       hp, maxHp: hp,
-      speed: 12 + wave * 1.4 + rand(-1.5, 1.5),
+      // Was 12+1.4w: a ~600px climb at that speed took 30-40s, giving the
+      // cannon dozens of cascades to grind through. Halving the climb makes
+      // "how far did it get" a real variable again.
+      speed: 24 + wave * 2.6 + rand(-1.5, 1.5),
       power: 6, bounty: 3 + wave,
       wob: rand(0, Math.PI * 2),
     });
@@ -276,38 +336,110 @@
       x: bx,
       y: CANNON_Y + 16,
       vx: rand(-9, 9), vy: 70,
-      charge: 1, hit: new Set(), age: 0,
+      gen: 0, hit: new Set(), age: 0, born: 0,
     });
     addFx({ type: "muzzle", x: bx, y: CANNON_Y + 6, life: 0.16 });
     SFX.fire();
+  }
+
+  // ---- Split ---------------------------------------------------------------
+  // The ball BOUNCES off the pin and splits out of that bounce — it does not
+  // vanish and get replaced by a downward fan. Concretely:
+  //   1. reflect the incoming velocity off the contact normal (real plinko),
+  //   2. fan the fragments around THAT reflected heading, not around straight-down,
+  //   3. start every fragment at the single contact point so they visibly emerge
+  //      from the impact and separate over the next few frames.
+  // Fanning around the reflection is what makes a glancing left-side hit throw
+  // the whole spray left; fanning around π/2 (the old version) threw the shot's
+  // direction away entirely, which is why it read as "ball disappears, 3 appear".
+  //
+  // The parent is reused as fragment 0 so the caller's index stays valid; the
+  // rest are pushed onto the end of G.balls (the update loop walks downward, so
+  // they are picked up next frame rather than mid-iteration).
+  //
+  // Fragments inherit a COPY of the parent's hit set: a pin still counts once
+  // per lineage, which is what keeps a dense board from looping forever.
+  // Splitting stops at splitDepth() or the MAX_BALLS ceiling — past either, the
+  // caller falls back to a plain plinko bounce.
+  function splitBall(b, tier, cc, nx, ny) {
+    // taper by generation — see FRAG_DECAY
+    const n = Math.max(MIN_FRAGS, Math.round(tierFrags(tier) * Math.pow(FRAG_DECAY, Math.max(0, b.gen - 1))));
+    // Outgoing heading = the contact normal, forced into the downward half.
+    // A true mirror reflection off the TOP of a pin points straight back up, and
+    // at these damped speeds the fragments just hover on the pin's crown (seen
+    // in frame captures). A real peg makes the ball roll off its shoulder — so
+    // keep the horizontal sense of the normal (this is what makes a left-side
+    // hit throw the whole spray left) and clamp the vertical to descend.
+    let dx = nx, dy = ny < 0.25 ? 0.25 : ny;
+    const m = Math.hypot(dx, dy) || 1;
+    dx /= m; dy /= m;
+    const base = Math.atan2(dy, dx);
+    const speed = clamp(Math.hypot(b.vx, b.vy) * 0.62, 150, 420);
+    // Cap the fan: past ~1 rad the outer fragments fly sideways into the walls
+    // instead of continuing down through the rest of the board.
+    const spread = Math.min(0.95, 0.26 + 0.05 * n);
+    const room = MAX_BALLS - G.balls.length;
+    const made = Math.min(n, 1 + Math.max(0, room));
+
+    // one shared birth point, right where the ball struck the pin
+    const off = tierR(tier) + BALL_R + 0.5;
+    const px = cc.x + nx * off, py = cc.y + ny * off;
+
+    for (let k = 0; k < made; k++) {
+      const t = made === 1 ? 0 : (k / (made - 1)) * 2 - 1; // -1..1
+      const a = base + t * spread + rand(-0.05, 0.05);
+      // Fragments come out at a fraction of the impact speed — fast enough to
+      // visibly separate within the pop animation, slow enough that gravity
+      // still pulls them into the pins below instead of flinging them clear.
+      const sp = speed * rand(0.5, 0.78);
+      const vx = Math.cos(a) * sp, vy = Math.sin(a) * sp;
+      if (k === 0) {
+        b.x = px; b.y = py; b.vx = vx; b.vy = vy; b.gen++; b.born = 0;
+      } else {
+        G.balls.push({ x: px, y: py, vx, vy, gen: b.gen, hit: new Set(b.hit), age: 0, born: 0 });
+      }
+    }
   }
 
   const setAimX = (x) => { G.cannon.x = clamp(x, BOARD_X0 + BALL_R, BOARD_X1 - BALL_R); };
   const aimCol = () => clamp(Math.floor((G.cannon.x - BOARD_X0) / CELL), 0, COLS - 1);
 
   // ---- Explosion ----------------------------------------------------------
-  function explode(x, y, charge) {
-    const eff = charge > 1 ? charge : charge * 0.5;
-    const radius = (32 + 9 * Math.log2(clamp(charge, 2, 220))) * boomScale();
-    addFx({ type: "boom", x, y, life: 0.5, r1: radius, charge });
-    addFx({ type: "flash", x, y, life: 0.12, r1: radius * 0.7 });
+  // Juice is deliberately restrained here: with fragments bursting a dozen at a
+  // time, the old per-hit hit-stop and heavy shake made the game unreadable.
+  // Shake accumulates in tiny increments toward a low ceiling, and the boom
+  // sound is throttled so simultaneous bursts read as one thud, not a wall.
+  let lastBoomT = -1;
+  function boomSound(dmg) {
+    if (G.t - lastBoomT < 0.055) return;
+    lastBoomT = G.t;
+    SFX.boom(dmg);
+  }
+  function explode(x, y, dmg) {
+    const radius = boomRadius();
+    addFx({ type: "boom", x, y, life: 0.34, r1: radius, dmg });
+    addFx({ type: "flash", x, y, life: 0.09, r1: radius * 0.7 });
     // shrapnel
-    const nShards = Math.round(clamp(4 + charge / 6, 5, 16));
+    const nShards = Math.round(clamp(2 + dmg / 8, 2, 7));
     for (let k = 0; k < nShards; k++) {
-      const a = rand(0, Math.PI * 2), sp = rand(60, 60 + radius * 3);
+      const a = rand(0, Math.PI * 2), sp = rand(50, 50 + radius * 2.2);
       addFx({ type: "shard", x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 30,
-              life: rand(0.35, 0.65), color: k % 2 ? "#ffd24a" : "#ff8a3a", r: rand(2, 4) });
+              life: rand(0.25, 0.45), color: k % 2 ? "#ffd24a" : "#ff8a3a", r: rand(1.5, 3) });
     }
-    // impact feel + sound, scaled by charge
-    if (charge > 6) G.hitStop = Math.max(G.hitStop, clamp(0.02 + charge / 1100, 0, 0.11));
-    if (charge > 8) G.shake = Math.max(G.shake, clamp(charge / 120, 0.2, 0.9));
-    if (charge > 2) SFX.boom(charge);
+    G.shake = Math.min(0.35, G.shake + 0.03);
+    boomSound(dmg);
 
     for (const e of G.enemies) {
       const d = dist(x, y, e.x, e.y);
       if (d <= radius + e.r) {
-        const dmg = eff * (1 - 0.35 * clamp(d / radius, 0, 1));
-        e.hp -= dmg;
+        const applied = dmg * (1 - 0.35 * clamp(d / radius, 0, 1));
+        e.hp -= applied;
+        // Balance telemetry: RAW output, deliberately not clamped to the
+        // target's remaining HP — the tuning loop divides this by the wave's
+        // total enemy HP to get the overkill ratio, and clamping would pin that
+        // to 1.00 whenever the wave is cleared. A split cascade's output is far
+        // harder to estimate on paper than one charged ball's was.
+        G.dmgDealt += applied;
       }
     }
     // resolve kills
@@ -368,10 +500,17 @@
     if (G.cannon.timer <= 0) { dropBall(G.cannon.x); G.cannon.timer = fireCooldown(); }
 
     // ---- Balls ----
-    const cap = effCap();
+    // NOTE on iteration order: splitBall() PUSHES fragments onto the end of
+    // G.balls while this descending loop runs. Descending means the new tail
+    // entries are never visited this frame (they start next frame), and the
+    // splice(i,1) calls below stay correct because pushes only touch higher
+    // indices. Don't flip this to an ascending loop.
+    const dmg = ballDamage();
+    const depth = splitDepth();
     for (let i = G.balls.length - 1; i >= 0; i--) {
       const b = G.balls[i];
       b.age += dt;
+      b.born += dt; // drives the pop-out scale in drawBalls
       b.vy += gravityNow() * dt;
       b.x += b.vx * dt;
       b.y += b.vy * dt;
@@ -379,44 +518,55 @@
       if (b.x < BOARD_X0 + BALL_R) { b.x = BOARD_X0 + BALL_R; b.vx = Math.abs(b.vx) * 0.6; }
       if (b.x > BOARD_X1 - BALL_R) { b.x = BOARD_X1 - BALL_R; b.vx = -Math.abs(b.vx) * 0.6; }
 
-      // pin collisions (each pin once per ball)
-      let exploded = false;
-      for (let r = 0; r < ROWS && !exploded; r++) {
+      // pin collisions (each pin once per ball lineage) -> SPLIT.
+      // Strictly ONE pin per ball per frame: without the old overload check to
+      // stop the row scan, a ball repositioned onto a pin's surface could clip a
+      // neighbouring row's pin in the same frame and split twice off one drop.
+      let exploded = false, hitPin = false;
+      for (let r = 0; r < ROWS && !hitPin; r++) {
         for (let c = 0; c < COLS; c++) {
           const p = G.board[r][c];
           if (!p) continue;
           const key = r * COLS + c;
           if (b.hit.has(key)) continue;
           const cc = cellCenter(c, r);
+          const pr = tierR(p.tier);
           const d = dist(b.x, b.y, cc.x, cc.y);
-          if (d < BALL_R + PIN_R) {
-            b.charge *= tierMult(p.tier);
+          if (d < BALL_R + pr) {
             b.hit.add(key);
-            // deflect (plinko)
-            let nx = (b.x - cc.x) / (d || 1), ny = (b.y - cc.y) / (d || 1);
-            const vdot = b.vx * nx + b.vy * ny;
-            b.vx = (b.vx - 2 * vdot * nx) * 0.55 + rand(-15, 15);
-            b.vy = (b.vy - 2 * vdot * ny) * 0.55;
-            if (b.vy < 60) b.vy = 60; // keep falling
-            b.x = cc.x + nx * (BALL_R + PIN_R + 0.5);
-            b.y = cc.y + ny * (BALL_R + PIN_R + 0.5);
-            addFx({ type: "spark", x: cc.x, y: cc.y, life: 0.2, color: tierColor(p.tier) });
+            hitPin = true;
+            // contact normal: pin centre -> ball. Both branches below bounce off
+            // it, so a split and a spent-budget hit deflect the same way.
+            const nx = (b.x - cc.x) / (d || 1), ny = (b.y - cc.y) / (d || 1);
+            const ix = cc.x + nx * pr, iy = cc.y + ny * pr; // impact point on the rim
+            addFx({ type: "spark", x: ix, y: iy, life: 0.2, color: tierColor(p.tier) });
             SFX.ding(p.tier);
-            if (b.charge >= cap) { // OVERLOAD
-              explode(b.x, b.y, b.charge);
-              G.balls.splice(i, 1);
-              exploded = true;
+            if (b.gen < depth && G.balls.length < MAX_BALLS) {
+              splitBall(b, p.tier, cc, nx, ny);
+              // impact ring at the contact point, so the split reads as coming
+              // out of the bounce rather than out of the pin's centre
+              addFx({ type: "ring", x: ix, y: iy, life: 0.26, r0: 3, r1: 22, color: tierColor(p.tier) });
+              addFx({ type: "flash", x: ix, y: iy, life: 0.08, r1: 13 });
+            } else {
+              // out of split budget (or at the ball ceiling): plain plinko
+              // bounce, with the same shoulder-roll guarantee splitBall uses so
+              // a spent ball can't stall on a pin's crown either
+              const vdot = b.vx * nx + b.vy * ny;
+              b.vx = (b.vx - 2 * vdot * nx) * 0.6 + rand(-15, 15);
+              b.vy = (b.vy - 2 * vdot * ny) * 0.6;
+              if (b.vy < 70) b.vy = 70;
+              b.x = cc.x + nx * (BALL_R + pr + 0.5);
+              b.y = cc.y + ny * (BALL_R + pr + 0.5);
             }
             break;
           }
         }
       }
-      if (exploded) continue;
 
       // enemy contact
       for (const e of G.enemies) {
         if (dist(b.x, b.y, e.x, e.y) < BALL_R + e.r + 2) {
-          explode(b.x, b.y, b.charge);
+          explode(b.x, b.y, dmg);
           G.balls.splice(i, 1);
           exploded = true;
           break;
@@ -424,9 +574,15 @@
       }
       if (exploded) continue;
 
-      // reached the front line without hitting anyone -> ground burst at the gate.
-      // (uncharged balls still hit the incoming crowd, at "half charge" per the design.)
-      if (b.y > BOARD_Y1 + 22) { explode(b.x, BOARD_Y1 + 22, b.charge); G.balls.splice(i, 1); }
+      // Reached the front line without hitting anyone -> ground burst at the gate.
+      // The doc wants a ball that never connected to still graze the crowd, but
+      // the multiplier has to stay TINY under the split system: a cascade sends
+      // dozens of fragments down this same line every second, which turned the
+      // gate into a permanent meat grinder. Enemies then died on arrival no
+      // matter their HP — raising enemy HP 3x changed nothing measurable, waves
+      // just ran longer. At 0.15 the kill has to be earned where the spray
+      // actually lands, so how far a climber gets is a real variable again.
+      if (b.y > BOARD_Y1 + 22) { explode(b.x, BOARD_Y1 + 22, dmg * 0.15); G.balls.splice(i, 1); }
     }
 
     // ---- Enemy spawning ----
@@ -465,14 +621,17 @@
       if (!p) continue;
       if (gnawSet.has(r * COLS + c)) {
         p.gnaw += dt;
-        if (p.gnaw >= GNAW_TIME) {
+        // Demote, but never delete: under the split system a pin's output is
+        // MULTIPLICATIVE with the rest of the board, so erasing pins compounds
+        // into an unrecoverable death spiral (playtest: 7 pins -> 1 by wave 4,
+        // 2 balls a drop, no way back). Demotion still hurts plenty — a gnawed
+        // T4 drops from 5 fragments to 2 — the board just can't hit zero.
+        if (p.gnaw >= GNAW_TIME && p.tier > 1) {
           p.tier -= 1; p.gnaw = 0;
           const cc = cellCenter(c, r);
           addFx({ type: "spark", x: cc.x, y: cc.y, life: 0.25, color: "#ff5d73" });
-          if (p.tier < 1) {
-            G.board[r][c] = null;
-            if (G.selected && G.selected.col === c && G.selected.row === r) G.selected = null;
-          }
+        } else if (p.gnaw >= GNAW_TIME) {
+          p.gnaw = GNAW_TIME; // T1 floor: holds, keeps showing the pressure ring
         }
       } else if (p.gnaw > 0) {
         p.gnaw = Math.max(0, p.gnaw - dt * 0.5); // recover from brief contact
@@ -500,28 +659,55 @@
     if (roll > 0.95 - wave * 0.02) tier = 3;
     else if (roll > 0.72 - wave * 0.03) tier = 2;
     tier = Math.min(tier, MAX_TIER);
-    return { type: "pin", tier, label: "PIN  T" + tier, desc: "×" + tierMult(tier) + " multiplier pin", color: tierColor(tier) };
+    return { type: "pin", tier, label: "PIN  T" + tier, desc: "Topu " + tierFrags(tier) + " parçaya böler", color: tierColor(tier) };
+  }
+  // GÜÇ cards are the whole power curve now: pins only decide HOW MANY balls
+  // reach the crowd, these decide what each one is worth.
+  const POWER_COL = "#ff9f38";
+  function makePowerCard() {
+    const pool = [
+      { type: "power", key: "flat", amount: 3, label: "GÜÇ: Ağır Barut", desc: "Top hasarı +3", color: POWER_COL },
+      { type: "power", key: "mult", amount: 0.25, label: "GÜÇ: Çelik Uç", desc: "Top hasarı +%25", color: POWER_COL },
+      { type: "power", key: "radius", amount: 7, label: "GÜÇ: Şarapnel", desc: "Patlama yarıçapı +7", color: POWER_COL },
+      { type: "power", key: "depth", amount: 1, label: "GÜÇ: Zincir Kırılma", desc: "Bölünme derinliği +1", color: POWER_COL },
+    ];
+    // depth is the strongest card by far (it multiplies every pin at once) —
+    // keep it rare so it reads as a jackpot, not the default pick.
+    const roll = Math.random();
+    if (roll > 0.88) return pool[3];
+    return pool[Math.floor(Math.random() * 3)];
   }
   function makeRuneCard() {
     const pool = [];
-    if (G.runes.rapid < 4) pool.push({ type: "rune", key: "rapid", label: "RÜN: Rapid Fire", desc: "Cannon cooldown −18%", color: "#c58bff" });
-    if (!G.runes.heavy) pool.push({ type: "rune", key: "heavy", label: "RÜN: Heavy Ball", desc: "Capacity ×1.25, ball slower", color: "#c58bff" });
-    if (!G.runes.bigBoom) pool.push({ type: "rune", key: "bigBoom", label: "RÜN: Big Boom", desc: "Explosion radius +30%", color: "#c58bff" });
+    if (G.runes.rapid < 4) pool.push({ type: "rune", key: "rapid", label: "RÜN: Rapid Fire", desc: "Top atış hızı +%18", color: "#c58bff" });
+    if (!G.runes.heavy) pool.push({ type: "rune", key: "heavy", label: "RÜN: Ağır Top", desc: "Top yavaş düşer, daha çok pine değer", color: "#c58bff" });
+    if (!G.runes.bigBoom) pool.push({ type: "rune", key: "bigBoom", label: "RÜN: Big Boom", desc: "Patlama yarıçapı +%30", color: "#c58bff" });
+    if (!G.runes.fork) pool.push({ type: "rune", key: "fork", label: "RÜN: Çatal", desc: "Bölünme derinliği +1", color: "#c58bff" });
     if (!pool.length) return null;
     return pool[Math.floor(Math.random() * pool.length)];
   }
   function makeRepairCard() {
-    return { type: "repair", label: "ZEMİN: Repair", desc: "+30 castle HP", color: "#5ce87a" };
+    return { type: "repair", label: "ZEMİN: Onarım", desc: "+30 kale HP", color: "#5ce87a" };
   }
   function makeCard() {
     const r = Math.random();
-    if (r < 0.55) return makePinCard();
-    if (r < 0.82) return makeRuneCard() || makePinCard();
+    if (r < 0.40) return makePinCard();
+    if (r < 0.68) return makePowerCard();
+    if (r < 0.90) return makeRuneCard() || makePowerCard();
     return makeRepairCard();
   }
-  function openDraft() {
+  // Guarantee one PIN and one GÜÇ in every hand. Pins are board growth; GÜÇ is
+  // now the entire damage curve, so a run that draws none is unwinnable — a
+  // playtest lost at wave 4 having never been offered one, stuck at base damage
+  // for the whole run. Slot 2 stays free so runes/repair still show up.
+  function dealHand() {
     const cards = [makeCard(), makeCard(), makeCard()];
     if (!cards.some((c) => c.type === "pin")) cards[0] = makePinCard();
+    if (!cards.some((c) => c.type === "power")) cards[1] = makePowerCard();
+    return cards;
+  }
+  function openDraft() {
+    const cards = dealHand();
     G.draft = { cards, rerollCost: 5 };
     G.mode = "draft";
     G.banner = "";
@@ -548,6 +734,14 @@
       if (card.key === "rapid") G.runes.rapid++;
       else if (card.key === "heavy") G.runes.heavy = true;
       else if (card.key === "bigBoom") G.runes.bigBoom = true;
+      else if (card.key === "fork") G.runes.fork = true;
+      G.draft = null;
+      beginWave(G.wave + 1);
+    } else if (card.type === "power") {
+      if (card.key === "flat") G.up.flat += card.amount;
+      else if (card.key === "mult") G.up.mult += card.amount;
+      else if (card.key === "radius") G.up.radius += card.amount;
+      else if (card.key === "depth") G.up.depth += card.amount;
       G.draft = null;
       beginWave(G.wave + 1);
     } else if (card.type === "repair") {
@@ -559,9 +753,7 @@
   function rerollDraft() {
     if (G.gold < G.draft.rerollCost) return;
     G.gold -= G.draft.rerollCost;
-    const cards = [makeCard(), makeCard(), makeCard()];
-    if (!cards.some((c) => c.type === "pin")) cards[0] = makePinCard();
-    G.draft.cards = cards;
+    G.draft.cards = dealHand();
     G.draft.rerollCost += 3;
     layoutDraft();
   }
@@ -770,7 +962,7 @@
       const p = G.board[r][c]; if (!p) continue;
       const cc = cellCenter(c, r);
       const col = tierColor(p.tier);
-      const pr = PIN_R * (1 + (p.pop || 0) * 0.6); // merge scale-pop
+      const pr = tierR(p.tier) * (1 + (p.pop || 0) * 0.6); // merge scale-pop
       // body
       ctx.beginPath();
       ctx.arc(cc.x, cc.y, pr, 0, Math.PI * 2);
@@ -783,15 +975,15 @@
       ctx.lineWidth = 2;
       ctx.strokeStyle = "rgba(0,0,0,0.35)";
       ctx.stroke();
-      // multiplier label
+      // split-count label ("×3" now literally means "3 balls come out")
       ctx.fillStyle = "#0c0e16";
       ctx.font = "bold 17px system-ui, sans-serif";
       ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText("×" + tierMult(p.tier), cc.x, cc.y + 1);
+      ctx.fillText("×" + tierFrags(p.tier), cc.x, cc.y + 1);
       // gnaw indicator
       if (p.gnaw > 0) {
         ctx.beginPath();
-        ctx.arc(cc.x, cc.y, PIN_R + 3, -Math.PI / 2, -Math.PI / 2 + (p.gnaw / GNAW_TIME) * Math.PI * 2);
+        ctx.arc(cc.x, cc.y, tierR(p.tier) + 3, -Math.PI / 2, -Math.PI / 2 + (p.gnaw / GNAW_TIME) * Math.PI * 2);
         ctx.strokeStyle = "#ff5d73"; ctx.lineWidth = 3; ctx.stroke();
       }
     }
@@ -820,36 +1012,35 @@
     }
   }
 
+  // Every ball hits for the same amount, so there is no per-ball number to read
+  // any more — the label is gone (it was unreadable at 100+ balls anyway).
+  // Generation is the only thing worth seeing: fresh drops are big and pale,
+  // late fragments small and hot, so you can read the spray's depth at a glance.
+  const POP_TIME = 0.15; // seconds for a fresh fragment to reach full size
   function drawBalls() {
-    const cap = effCap();
+    const depth = Math.max(1, splitDepth());
     for (const b of G.balls) {
-      const frac = clamp(b.charge / cap, 0, 1);
-      const hue = 210 - frac * 210; // blue -> red as it nears capacity
-      const col = `hsl(${hue},95%,60%)`;
-      // glow
+      const g = clamp(b.gen / depth, 0, 1);
+      const hue = 205 - g * 175; // blue -> orange with each split
+      // Pop-out: every fragment is born at the same contact point, so scaling
+      // them up from small as they fan apart is what sells "one ball broke into
+      // several" instead of "several balls appeared". Overshoot slightly past 1
+      // so the split lands with a bit of snap.
+      const pop = b.born < POP_TIME
+        ? 0.3 + 0.9 * (b.born / POP_TIME)                              // 0.30 -> 1.20
+        : 1 + 0.2 * (1 - clamp((b.born - POP_TIME) / 0.1, 0, 1));      // 1.20 -> 1.00
+      const r = BALL_R * (1 - g * 0.3) * pop;
+      // fresh fragments flare white for the first instant of the split
+      const flare = 1 - clamp(b.born / 0.09, 0, 1);
       ctx.beginPath();
-      ctx.arc(b.x, b.y, BALL_R + 6, 0, Math.PI * 2);
-      ctx.fillStyle = `hsla(${hue},95%,60%,0.25)`;
+      ctx.arc(b.x, b.y, r + 5 + flare * 4, 0, Math.PI * 2);
+      ctx.fillStyle = `hsla(${hue},95%,62%,${0.22 + flare * 0.35})`;
       ctx.fill();
-      // near-capacity warning: pulsing red ring (about to overload)
-      if (frac > 0.68) {
-        const pulse = 0.5 + 0.5 * Math.sin(G.t * 22);
-        ctx.beginPath();
-        ctx.arc(b.x, b.y, BALL_R + 8 + pulse * 5, 0, Math.PI * 2);
-        ctx.strokeStyle = `rgba(255,60,40,${0.35 + 0.5 * pulse})`;
-        ctx.lineWidth = 2 + pulse * 2;
-        ctx.stroke();
-      }
-      // body
       ctx.beginPath();
-      ctx.arc(b.x, b.y, BALL_R, 0, Math.PI * 2);
-      ctx.fillStyle = col; ctx.fill();
-      ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(255,255,255,0.7)"; ctx.stroke();
-      // charge label
-      ctx.fillStyle = "#fff";
-      ctx.font = "bold 11px system-ui, sans-serif";
-      ctx.textAlign = "center"; ctx.textBaseline = "bottom";
-      ctx.fillText("×" + Math.round(b.charge), b.x, b.y - BALL_R - 3);
+      ctx.arc(b.x, b.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = flare > 0.02 ? `hsl(${hue},95%,${62 + flare * 33}%)` : `hsl(${hue},95%,62%)`;
+      ctx.fill();
+      ctx.lineWidth = 1.2; ctx.strokeStyle = "rgba(255,255,255,0.7)"; ctx.stroke();
     }
   }
 
@@ -867,7 +1058,7 @@
   function drawFx() {
     for (const f of G.fx) {
       if (f.type === "boom") {
-        const t = 1 - f.life / 0.5;
+        const t = 1 - f.life / f.life0;
         const r = f.r1 * (0.3 + 0.7 * t);
         ctx.globalAlpha = (1 - t) * 0.9;
         ctx.beginPath(); ctx.arc(f.x, f.y, r, 0, Math.PI * 2);
@@ -878,7 +1069,7 @@
         ctx.fillStyle = g; ctx.fill();
         ctx.globalAlpha = 1;
       } else if (f.type === "ring") {
-        const t = 1 - f.life / (f.life0 || 0.3);
+        const t = 1 - f.life / f.life0;
         const r = (f.r0 || 2) + ((f.r1 || 20) - (f.r0 || 2)) * t;
         ctx.globalAlpha = clamp(f.life * 3, 0, 1);
         ctx.beginPath(); ctx.arc(f.x, f.y, r, 0, Math.PI * 2);
@@ -890,7 +1081,7 @@
         ctx.fillStyle = f.color || "#fff"; ctx.fill();
         ctx.globalAlpha = 1;
       } else if (f.type === "merge") {
-        const t = 1 - f.life / 0.45;
+        const t = 1 - f.life / f.life0;
         ctx.globalAlpha = 1 - t;
         ctx.beginPath(); ctx.arc(f.x, f.y, PIN_R + t * 14, 0, Math.PI * 2);
         ctx.strokeStyle = f.color || "#fff"; ctx.lineWidth = 3; ctx.stroke();
@@ -906,7 +1097,7 @@
         ctx.fillStyle = f.color || "#ffd24a"; ctx.fill();
         ctx.globalAlpha = 1;
       } else if (f.type === "flash") {
-        const t = clamp(f.life / 0.12, 0, 1);
+        const t = clamp(f.life / f.life0, 0, 1);
         ctx.globalAlpha = t * 0.85;
         ctx.beginPath(); ctx.arc(f.x, f.y, (f.r1 || 30) * (1.1 - t * 0.4), 0, Math.PI * 2);
         ctx.fillStyle = "#fff"; ctx.fill();
@@ -1055,11 +1246,16 @@
     ctx.fillText("WAVE " + G.wave + "/" + TOTAL_WAVES, W - 12, 6);
     ctx.fillStyle = "#ffd24a"; ctx.textAlign = "left";
     ctx.fillText("⬤ " + G.gold, 12, 6);
+    // Power readout — with no per-ball charge number left on the board, this is
+    // the only place the player can see what a hit is actually worth.
+    ctx.fillStyle = POWER_COL; ctx.font = "bold 11px system-ui"; ctx.textAlign = "right";
+    ctx.fillText("DMG " + (Math.round(ballDamage() * 10) / 10) + "   BÖL " + splitDepth(), W - 12, 22);
     // runes summary (small, left)
     const rs = [];
     if (G.runes.rapid) rs.push("RF×" + G.runes.rapid);
-    if (G.runes.heavy) rs.push("HB");
+    if (G.runes.heavy) rs.push("AT");
     if (G.runes.bigBoom) rs.push("BB");
+    if (G.runes.fork) rs.push("ÇT");
     if (rs.length) {
       ctx.fillStyle = "#c58bff"; ctx.font = "10px system-ui"; ctx.textAlign = "left";
       ctx.fillText(rs.join(" "), 12, 20);
@@ -1115,6 +1311,7 @@
   function cardTypeTag(card) {
     if (card.type === "pin") return "PIN";
     if (card.type === "rune") return "RÜN";
+    if (card.type === "power") return "GÜÇ";
     return "ZEMİN";
   }
 
@@ -1127,7 +1324,7 @@
       ctx.beginPath(); ctx.arc(cx, cy, 16, 0, Math.PI * 2);
       ctx.fillStyle = tierColor(G.pending.tier); ctx.fill();
       ctx.fillStyle = "#0c0e16"; ctx.font = "bold 12px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText("×" + tierMult(G.pending.tier), cx, cy + 1);
+      ctx.fillText("×" + tierFrags(G.pending.tier), cx, cy + 1);
       ctx.fillStyle = "#fff"; ctx.font = "bold 13px system-ui";
       ctx.fillText("PIN yerleştir", cx, cy + 30);
     }
@@ -1142,13 +1339,13 @@
     ctx.fillText("SIEGE", W / 2, 268);
     ctx.fillStyle = "#cfd6ff"; ctx.font = "14px system-ui";
     const lines = [
-      "Top otomatik ateş eder — nişan yok.",
-      "Gülleler pin'lere çarptıkça YÜK toplar (çarpımsal).",
-      "Yük ×100'e ulaşınca PATLAR — düşman cephesinde dolsun!",
+      "Dalga başında topun kolonunu seç, sonra kilitlenir.",
+      "Gülle pin'e çarptıkça İKİYE, ÜÇE, DÖRDE BÖLÜNÜR.",
+      "Her parça aynı hasarı vurur — çok parça = geniş yağmur.",
       "",
       "Pin'e dokun → seç, aynı tier'a dokun → MERGE.",
-      "Merge gücü yukarı taşır ve derin bandı boşaltır.",
-      "Dalga sonunda kart seç. Kaleyi koru.",
+      "Yüksek tier = daha çok parça + daha geniş hedef.",
+      "Dalga sonunda GÜÇ kartı seç: hasar burada büyür.",
       "",
       "f = tam ekran   •   m = ses aç/kapa",
     ];
@@ -1209,7 +1406,7 @@
       const p = G.board[r][c];
       if (p) {
         const cc = cellCenter(c, r);
-        pins.push({ col: c, row: r, band: bandOfRow(r), x: Math.round(cc.x), y: Math.round(cc.y), tier: p.tier, mult: tierMult(p.tier) });
+        pins.push({ col: c, row: r, band: bandOfRow(r), x: Math.round(cc.x), y: Math.round(cc.y), tier: p.tier, frags: tierFrags(p.tier) });
       }
     }
     const payload = {
@@ -1217,8 +1414,14 @@
       mode: G.mode,
       wave: G.wave, totalWaves: TOTAL_WAVES,
       castleHP: Math.ceil(G.castle.hp), castleMax: G.castle.max,
-      gold: G.gold, kills: G.kills,
-      capacity: Math.round(effCap()),
+      gold: G.gold, kills: G.kills, dmgDealt: Math.round(G.dmgDealt),
+      power: {
+        damage: +ballDamage().toFixed(2),
+        splitDepth: splitDepth(),
+        boomRadius: Math.round(boomRadius()),
+        ballCount: G.balls.length, maxBalls: MAX_BALLS,
+        note: "pins split a ball into `frags` pieces; every ball deals the same `damage`. Growth comes from GÜÇ cards, not from charging.",
+      },
       cannon: {
         x: Math.round(G.cannon.x), y: CANNON_Y,
         cooldown: +fireCooldown().toFixed(2), timer: +G.cannon.timer.toFixed(2),
@@ -1228,11 +1431,12 @@
         control: "mode 'aiming' at each wave start: drag left/right, release to lock. Then it auto-fires from there for the whole wave.",
       },
       aim: { active: G.aim.active, touched: G.aim.touched },
-      runes: { rapid: G.runes.rapid, heavy: G.runes.heavy, bigBoom: G.runes.bigBoom },
+      runes: { rapid: G.runes.rapid, heavy: G.runes.heavy, bigBoom: G.runes.bigBoom, fork: G.runes.fork },
+      upgrades: { flat: G.up.flat, mult: +G.up.mult.toFixed(2), depth: G.up.depth, radius: G.up.radius },
       spawn: { spawned: G.spawn.done, total: G.spawn.count },
       board: { cols: COLS, rows: ROWS, x0: BOARD_X0, y0: BOARD_Y0, cell: CELL },
       pins,
-      balls: G.balls.map((b) => ({ x: Math.round(b.x), y: Math.round(b.y), charge: Math.round(b.charge), vy: Math.round(b.vy) })),
+      balls: G.balls.map((b) => ({ x: Math.round(b.x), y: Math.round(b.y), gen: b.gen, vy: Math.round(b.vy) })),
       enemies: G.enemies.map((e) => ({ x: Math.round(e.x), y: Math.round(e.y), hp: Math.ceil(e.hp), maxHp: e.maxHp, r: e.r })),
       selected: G.selected,
       pending: G.pending,
